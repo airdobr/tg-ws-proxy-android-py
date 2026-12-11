@@ -69,6 +69,7 @@ class SettingsActivity : Activity() {
         val cf = check("cf", "Включить CF-прокси", true)
         val h2 = check("h2", "Мультиплексирование медиа (HTTP/2)", true)
         val ns = check("no_secure", "Выключить TLS для CF-прокси и CF-worker (всегда)", false)
+        check("auto_restart", "Перезапускать прокси при смене сети (Wi-Fi, мобильная, SIM)", true)
         check("auto_mobile", "Автоматически выключать TLS в мобильной сети и включать на Wi-Fi", true)
         fun sync() { h2.isEnabled = cf.isChecked && !ns.isChecked }
         cf.setOnCheckedChangeListener { _, _ -> sync() }; ns.setOnCheckedChangeListener { _, _ -> sync() }; sync()

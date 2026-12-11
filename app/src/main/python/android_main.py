@@ -1,45 +1,67 @@
-"""Точка входа для Android: запускает неизменённое ядро Flowseal через его же main()."""
+"""Точка входа для Android: запускает неизменённое ядро Flowseal через его же main().
+
+Ядро крутится в цикле: restart() останавливает сервер (закрывает все соединения
+и пулы WebSocket/HTTP2) и сразу поднимает его заново на том же порту.
+Нужно при смене сети: старые сокеты привязаны к прежнему интерфейсу и зависают.
+"""
 import sys
+
+_loop = None
+_stop = None
+_restart_pending = False
 
 
 def run(argv, log_file):
     sys.argv = ["tg_ws_proxy", *list(argv), "--log-file", log_file]
-    from proxy.tg_ws_proxy import main
-    main()
-
-
-def set_no_secure(value):
-    """Переключает TLS для CF-прокси/worker на ходу (при смене Wi-Fi / мобильной сети).
-
-    Флаг proxy_config.disable_secure ядро читает при каждом новом подключении,
-    а пул HTTP/2 (работает только с TLS) пересоздаём в цикле событий ядра.
-    Возвращает True, если режим изменился.
-    """
     import asyncio
     import logging
     import proxy.tg_ws_proxy as core
-    from proxy.cf_h2 import CfH2Pool
+
+    orig_run = core._run
+    log = logging.getLogger("tg-ws-proxy")
+
+    async def run_loop(stop_event=None):
+        global _loop, _stop, _restart_pending
+        _loop = asyncio.get_running_loop()
+        while True:
+            _restart_pending = False
+            _stop = asyncio.Event()
+            await orig_run(_stop)
+            if not _restart_pending:
+                break
+            log.info("Перезапуск ядра после смены сети")
+            await asyncio.sleep(0.5)
+
+    # main() вызывает asyncio.run(_run()) — подменяем _run на цикл с перезапуском.
+    core._run = run_loop
+    core.main()
+
+
+def restart():
+    """Перезапускает ядро (вызывается из Kotlin при смене сети). True, если запрос принят."""
+    global _restart_pending
+    loop, stop = _loop, _stop
+    if loop is None or stop is None:
+        return False
+    _restart_pending = True
+    loop.call_soon_threadsafe(stop.set)
+    return True
+
+
+def set_no_secure(value):
+    """Задаёт режим TLS для CF-прокси/worker (порт 80 без TLS / 443 с TLS).
+
+    Флаг proxy_config.disable_secure ядро читает при каждом новом подключении;
+    пул HTTP/2 пересоздаётся при перезапуске ядра (restart()).
+    Возвращает True, если режим изменился.
+    """
     from proxy.config import proxy_config
 
     value = bool(value)
     if proxy_config.disable_secure == value:
         return False
     proxy_config.disable_secure = value
+    import logging
     logging.getLogger("tg-ws-proxy").info(
-        "Сеть сменилась: TLS для CF %s", "выключен (порт 80)" if value else "включён (порт 443)")
-
-    srv = core._server_instance
-    if srv is None:
-        return True
-
-    async def swap_h2():
-        old = core.cf_h2_pool
-        core.cf_h2_pool = CfH2Pool() if proxy_config.h2_enabled else None
-        if old is not None:
-            try:
-                await old.close()
-            except Exception:
-                pass
-
-    asyncio.run_coroutine_threadsafe(swap_h2(), srv.get_loop())
+        "TLS для CF %s", "выключен (порт 80)" if value else "включён (порт 443)")
     return True

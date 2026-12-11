@@ -69,39 +69,73 @@ class ProxyService : Service() {
         return START_STICKY
     }
 
-    /** Следим за типом сети: в мобильной — без TLS (порт 80), на Wi-Fi — как в настройках. */
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var lastNet: android.net.Network? = null
+    @Volatile private var lastAddrs: Set<String>? = null
+    private val restartTask = Runnable { onNetworkChanged() }
+
+    /**
+     * Следим за сетью: при смене сети (Wi-Fi <-> мобильная, другая SIM/оператор, новый IP)
+     * ядро перезапускается — старые соединения висят на прежнем интерфейсе.
+     * Режим TLS: в мобильной сети без TLS (порт 80), на Wi-Fi — как в настройках.
+     */
     private fun watchNetwork() {
-        lastMobile = Prefs.isMobile(this)
         val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        lastMobile = Prefs.isMobile(this)
+        lastNet = cm.activeNetwork
+        lastAddrs = lastNet?.let { cm.getLinkProperties(it) }?.let(::addrs)
         val cb = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(n: android.net.Network, caps: android.net.NetworkCapabilities) {
                 val mobile = Prefs.isMobile(caps)
-                if (mobile == lastMobile) return
-                lastMobile = mobile
-                onNetworkTypeChanged(mobile)
+                if (n == lastNet && mobile == lastMobile) return
+                log("Сеть: ${if (mobile) "мобильная" else "Wi-Fi/другая"} (было: ${if (lastMobile == true) "мобильная" else "Wi-Fi/другая"})")
+                if (n != lastNet) lastAddrs = null
+                lastNet = n; lastMobile = mobile
+                scheduleRestart()
+            }
+            override fun onLinkPropertiesChanged(n: android.net.Network, lp: android.net.LinkProperties) {
+                val a = addrs(lp)
+                if (n != lastNet || a == lastAddrs) { lastAddrs = a; return }
+                val hadAddrs = lastAddrs != null
+                lastAddrs = a
+                if (hadAddrs) { log("Сеть: сменился IP-адрес"); scheduleRestart() }
             }
         }
         cm.registerDefaultNetworkCallback(cb)
         netCb = cb
     }
 
-    private fun onNetworkTypeChanged(mobile: Boolean) {
-        if (!Prefs.bool(this, "auto_mobile", true) || !pythonReady) return
-        val noSecure = Prefs.noSecureFor(this, mobile)
-        val changed = try {
-            Python.getInstance().getModule("android_main").callAttr("set_no_secure", noSecure).toBoolean()
-        } catch (e: Throwable) {
-            File(filesDir, "proxy.log").appendText("Ошибка переключения сети: $e\n"); false
-        }
-        startForegroundCompat()
-        if (changed) notifySwitch(mobile, noSecure)
+    private fun addrs(lp: android.net.LinkProperties) =
+        lp.linkAddresses.map { it.address.hostAddress ?: "" }.filter { !it.startsWith("fe80") }.toSet()
+
+    /** Сеть при переключении «дребезжит» — ждём пару секунд и перезапускаем один раз. */
+    private fun scheduleRestart() {
+        handler.removeCallbacks(restartTask)
+        handler.postDelayed(restartTask, 2500)
     }
 
-    private fun notifySwitch(mobile: Boolean, noSecure: Boolean) {
+    private fun onNetworkChanged() {
+        if (!pythonReady) return
+        val mobile = lastMobile ?: Prefs.isMobile(this)
+        val mod = try { Python.getInstance().getModule("android_main") } catch (e: Throwable) { log("Python: $e"); return }
+        val tlsChanged = if (Prefs.bool(this, "auto_mobile", true)) try {
+            mod.callAttr("set_no_secure", Prefs.noSecureFor(this, mobile)).toBoolean()
+        } catch (e: Throwable) { log("Ошибка переключения TLS: $e"); false } else false
+        val restarted = Prefs.bool(this, "auto_restart", true) && try {
+            mod.callAttr("restart").toBoolean()
+        } catch (e: Throwable) { log("Ошибка перезапуска: $e"); false }
+        startForegroundCompat()
+        if (restarted || tlsChanged) notifySwitch(mobile, Prefs.noSecureFor(this, mobile), restarted)
+    }
+
+    private fun log(m: String) = try { File(filesDir, "proxy.log").appendText("$m\n") } catch (_: Exception) {}
+
+    private fun notifySwitch(mobile: Boolean, noSecure: Boolean, restarted: Boolean) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26)
             nm.createNotificationChannel(NotificationChannel("net", "Смена сети", NotificationManager.IMPORTANCE_DEFAULT))
-        val title = if (mobile) "Мобильная сеть: TLS выключен" else "Wi-Fi: TLS включён"
+        val title = (if (mobile) "Мобильная сеть" else "Wi-Fi") +
+            (if (restarted) ": прокси перезапущен" else "") + ", TLS " + (if (noSecure) "выкл" else "вкл")
         val text = if (noSecure) "Cloudflare через порт 80, HTTP/2 для медиа отключён"
                    else "Cloudflare через порт 443, HTTP/2 для медиа включён"
         val pi = android.app.PendingIntent.getActivity(
@@ -132,6 +166,7 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(restartTask)
         try { wake?.release() } catch (_: Exception) {}
         try { netCb?.let { (getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).unregisterNetworkCallback(it) } } catch (_: Exception) {}
         super.onDestroy()

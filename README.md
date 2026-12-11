@@ -7,6 +7,9 @@ Android-обёртка над [Flowseal/tg-ws-proxy](https://github.com/Flowseal
 Последний APK: [Releases](https://github.com/airdobr/tg-ws-proxy-android-py/releases/latest).
 Приложение само сообщает о новой версии на главном экране.
 
+При смене сети (Wi-Fi ↔ мобильная, другая SIM, новый IP) прокси сам перезапускается:
+закрывает старые соединения и снова слушает тот же порт. Отключается в настройках.
+
 ## Как приходят обновления
 GitHub Actions раз в сутки проверяет последний релиз Flowseal. Если он новее
 `UPSTREAM_VERSION`, workflow копирует ядро (`scripts/sync_upstream.sh`), поднимает
